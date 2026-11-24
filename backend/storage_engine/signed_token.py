@@ -52,12 +52,6 @@ def parse_and_verify_media_token(token: str, expected_file_id: str) -> Optional[
                     'expires_at': expires_at,
                 }
             return None
-        elif len(parts) == 2:
-            expires_at_str, sig = parts
-            expires_at = int(expires_at_str)
-            if time.time() > expires_at:
-                return None
-            return {'grant_type': 'legacy', 'expires_at': expires_at, 'sig': sig}
         return None
     except Exception:
         return None

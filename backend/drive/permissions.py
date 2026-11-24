@@ -1,7 +1,10 @@
 from typing import Optional
+from django.contrib.auth import get_user_model
 from django.db.models import Q
+from django.http import Http404
 from rest_framework.exceptions import ValidationError, PermissionDenied
-from drive.models import Folder, FileItem, Permission
+from drive.models import Folder, FileItem, Permission, ShareLink
+from storage_engine.signed_token import parse_and_verify_media_token
 
 ROLE_WEIGHTS = {
     'none': 0,
@@ -266,3 +269,39 @@ def get_accessible_files(user, folder_id=None, is_trashed=False, is_shared=False
         Q(permissions__user=user) |
         Q(folder_id__in=accessible_folder_ids)
     ).distinct()
+
+
+def authorize_file_access(request, file_item, allow_thumb_token=False):
+    """
+    Shared auth gate for file content endpoints (stream, thumb).
+    Raises Http404 for trashed items, PermissionDenied when neither the request user's
+    ACL nor a signed media token grants read access. 'thumb' grant tokens are only
+    accepted when allow_thumb_token=True (thumb endpoint), never for streaming.
+    """
+    if file_item.is_trashed or is_item_or_ancestor_trashed(file_item):
+        raise Http404("File not found or in trash.")
+    if request.user.is_authenticated and can_read(request.user, file_item):
+        return
+    token = request.query_params.get('token')
+    parsed = parse_and_verify_media_token(token, str(file_item.id)) if token else None
+    if parsed:
+        g = parsed.get('grant_type')
+        if g == 'thumb' and allow_thumb_token:
+            return
+        if g == 'user':
+            u = get_user_model().objects.filter(id=parsed['grant_id']).first()
+            if u and can_read(u, file_item):
+                return
+        elif g == 'share':
+            s = ShareLink.objects.filter(id=parsed['grant_id'], is_active=True).first()
+            if s and not s.is_expired():
+                t = s.file or s.folder
+                if t and not is_item_or_ancestor_trashed(t):
+                    if s.file_id == file_item.id:
+                        return
+                    curr = file_item.folder
+                    while curr:
+                        if curr.id == s.folder_id:
+                            return
+                        curr = curr.parent
+    raise PermissionDenied("You do not have permission to access this file.")

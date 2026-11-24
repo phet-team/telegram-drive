@@ -13,6 +13,7 @@
 ## 🌟 Key Features
 
 * **🎨 Google Drive UI Parity:** Complete folder tree navigation, breadcrumbs with context actions, drag-and-drop file organization, starred items, and soft-delete trash.
+* **🖼️ Inline Image Thumbnails:** Images render as 320px thumbnails directly in grid and list views — no need to open the preview modal. Thumbnails are HMAC-token-scoped, permission-checked, and re-encoded as JPEG.
 * **⚡ Persistent Telegram MTProto Engine:** Direct binary document streaming via Telethon with a persistent warm connection (no Bot API 50MB file size limits).
 * **🧩 Chunk Size Optimization:** Tune chunk sizes (`4 MB` to `32 MB+`) directly via `.env` according to your server RAM and network speed, strictly constrained within Telegram MTProto policy (up to 2,000 MB per chunk).
 * **⏩ RFC 9110 HTTP 206 Range Streaming:** Instant seeking and scrubbing for video, audio, and PDF preview without storing intermediate chunks on server disk.

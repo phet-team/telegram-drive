@@ -1,7 +1,8 @@
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
 from drive.models import Folder, FileItem, UploadSession, UploadChunk, Permission, ShareLink, UserStarredItem
-from drive.permissions import resolve_effective_role
+from drive.permissions import resolve_effective_role, can_read
+from storage_engine.signed_token import generate_media_token
 
 User = get_user_model()
 
@@ -45,13 +46,14 @@ class FileItemSerializer(serializers.ModelSerializer):
     folder_name = serializers.ReadOnlyField(source='folder.name')
     effective_role = serializers.SerializerMethodField()
     is_starred = serializers.SerializerMethodField()
+    thumb_token = serializers.SerializerMethodField()
 
     class Meta:
         model = FileItem
         fields = [
             'id', 'name', 'folder', 'folder_name', 'owner_email', 'owner_name', 'owner_avatar', 'owner_telegram_id', 'size',
             'mime_type', 'sha256', 'is_trashed', 'trashed_at',
-            'created_at', 'updated_at', 'effective_role', 'is_starred'
+            'created_at', 'updated_at', 'effective_role', 'is_starred', 'thumb_token'
         ]
         read_only_fields = ['id', 'size', 'mime_type', 'sha256', 'created_at', 'updated_at', 'owner_email', 'owner_name', 'owner_avatar', 'owner_telegram_id', 'folder_name']
 
@@ -66,6 +68,12 @@ class FileItemSerializer(serializers.ModelSerializer):
         if request and request.user.is_authenticated:
             return UserStarredItem.objects.filter(user=request.user, file=obj).exists()
         return False
+
+    def get_thumb_token(self, obj):
+        request = self.context.get('request')
+        if request and request.user.is_authenticated and can_read(request.user, obj):
+            return generate_media_token('thumb', str(obj.id), str(obj.id), expires_in_seconds=86400)
+        return None
 
 
 class UploadSessionSerializer(serializers.ModelSerializer):

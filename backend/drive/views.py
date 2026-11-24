@@ -2,6 +2,7 @@ import math
 import hashlib
 import secrets
 import logging
+from io import BytesIO
 from urllib.parse import quote
 from datetime import timedelta
 from django.utils import timezone
@@ -19,6 +20,7 @@ from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError, PermissionDenied, NotFound
 from django.views.decorators.clickjacking import xframe_options_exempt
 from django.utils.decorators import method_decorator
+from PIL import Image, ImageOps
 
 from drive.models import (
     Folder, FileItem, FileChunk, UploadSession,
@@ -31,7 +33,7 @@ from drive.serializers import (
 from drive.permissions import (
     resolve_effective_role, can_read, can_write, can_delete_forever,
     can_share, validate_folder_move, get_accessible_folders, get_accessible_files,
-    is_item_or_ancestor_trashed
+    is_item_or_ancestor_trashed, authorize_file_access
 )
 from authentication.token_permissions import (
     get_api_token, enforce_token_subtree, is_in_subtree, ApiTokenScopePermission,
@@ -39,7 +41,7 @@ from authentication.token_permissions import (
 from storage_engine import health
 from storage_engine.accounts import engine_for, resolve_upload_target
 from storage_engine.errors import ContentUnavailable, StorageNotConnected, StorageUnavailable
-from storage_engine.signed_token import generate_media_token, verify_media_token, parse_and_verify_media_token
+from storage_engine.signed_token import generate_media_token
 from config.env_schema import config
 
 logger = logging.getLogger(__name__)
@@ -722,44 +724,8 @@ class FileStreamView(views.APIView):
     def get(self, request, pk):
         file_item = get_object_or_404(FileItem, pk=pk)
 
-        # Trashed files or files inside trashed folders cannot be streamed
-        if file_item.is_trashed or is_item_or_ancestor_trashed(file_item):
-            raise Http404("File not found or in trash.")
-
-        # Auth verification: either user has permission OR valid signed media token
-        authorized = False
-        if request.user.is_authenticated and can_read(request.user, file_item):
-            authorized = True
-        else:
-            token = request.query_params.get('token')
-            if token:
-                parsed = parse_and_verify_media_token(token, str(file_item.id))
-                if parsed:
-                    if parsed.get('grant_type') == 'user':
-                        from django.contrib.auth import get_user_model
-                        grantee = get_user_model().objects.filter(id=parsed['grant_id']).first()
-                        if grantee and can_read(grantee, file_item):
-                            authorized = True
-                    elif parsed.get('grant_type') == 'share':
-                        share = ShareLink.objects.filter(id=parsed['grant_id'], is_active=True).first()
-                        if share and not share.is_expired():
-                            target = share.file or share.folder
-                            if target and not is_item_or_ancestor_trashed(target):
-                                if share.file_id == file_item.id:
-                                    authorized = True
-                                elif share.folder_id:
-                                    curr = file_item.folder
-                                    while curr:
-                                        if curr.id == share.folder_id:
-                                            authorized = True
-                                            break
-                                        curr = curr.parent
-                    elif parsed.get('grant_type') == 'legacy':
-                        if verify_media_token(file_item.owner_id, str(file_item.id), token):
-                            authorized = True
-
-        if not authorized:
-            raise PermissionDenied("You do not have permission to access this file.")
+        # Trash guard + auth: user ACL, or a valid signed media token ('thumb' grants rejected here)
+        authorize_file_access(request, file_item)
 
         etag = f'"{file_item.sha256 or str(file_item.id)}"'
         if_none_match = request.headers.get('If-None-Match')
@@ -937,6 +903,62 @@ class FileStreamView(views.APIView):
         if 'X-Frame-Options' in response:
             del response['X-Frame-Options']
         return response
+
+
+class FileThumbView(views.APIView):
+    """On-the-fly JPEG thumbnail (max 320x320) for image files, for grid/list views."""
+    permission_classes = [permissions.AllowAny, ApiTokenScopePermission]
+
+    def get(self, request, pk):
+        f = get_object_or_404(FileItem, pk=pk)
+        authorize_file_access(request, f, allow_thumb_token=True)
+        mt = (f.mime_type or '').split(';')[0].strip().lower()
+        if not mt.startswith('image/') or mt == 'image/svg+xml':
+            raise Http404("No thumbnail for this file type.")
+
+        etag = f'"thumb-{f.sha256 or f.id}"'
+        cache_headers = {'ETag': etag, 'Cache-Control': 'private, no-store', 'Vary': 'Authorization'}
+        if request.headers.get('If-None-Match') == etag:
+            return HttpResponse(status=304, headers=cache_headers)
+
+        engine, buf, img = engine_for(f.storage_account), bytearray(), None
+        for c in f.chunks.order_by('chunk_index'):
+            buf.extend(engine.download_chunk(c.telegram_file_id, c.telegram_message_id))
+            cand = None
+            try:
+                cand = Image.open(BytesIO(buf))
+                if cand.width * cand.height > 20_000_000:
+                    cand.close()
+                    break
+                cand.draft('RGB', (320, 320))
+                cand.load()
+                img = cand
+                break
+            except Exception:
+                if cand is not None:
+                    cand.close()
+                if len(buf) > 16 * 1024 * 1024:
+                    break
+                continue
+        if img is None:
+            raise Http404("Thumbnail could not be generated.")
+
+        src = img
+        try:
+            img = ImageOps.exif_transpose(src)
+            img.thumbnail((320, 320), Image.LANCZOS)
+            if img.mode in ('RGBA', 'LA', 'P'):
+                rgba = img.convert('RGBA')
+                bg = Image.new('RGB', rgba.size, 'white'); bg.paste(rgba, mask=rgba.getchannel('A')); img = bg
+            out = BytesIO()
+            img.convert('RGB').save(out, 'JPEG', quality=82, optimize=True)
+        except Exception:
+            raise Http404("Thumbnail could not be generated.")
+        finally:
+            src.close()
+        resp = HttpResponse(out.getvalue(), content_type='image/jpeg')
+        resp['ETag'], resp['Cache-Control'], resp['Vary'] = etag, 'private, no-store', 'Authorization'
+        return resp
 
 
 class ShareViewSet(viewsets.ModelViewSet):

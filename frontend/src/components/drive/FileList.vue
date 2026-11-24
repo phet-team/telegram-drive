@@ -105,7 +105,14 @@
             @touchmove="handleTouchMove"
           >
             <td class="py-2.5 px-3 sm:px-4 flex items-center gap-2 sm:gap-2.5 truncate max-w-xs">
-              <FileIcon :mime-type="file.mime_type" size="sm" class="shrink-0" />
+              <img
+                v-if="isImageFile(file) && file.thumb_token && !failedThumbs.has(file.id)"
+                :src="thumbUrl(file)"
+                :alt="file.name"
+                class="w-[18px] h-[18px] rounded-sm object-cover shrink-0"
+                @error="failedThumbs.add(file.id)"
+              />
+              <FileIcon v-else :mime-type="file.mime_type" size="sm" class="shrink-0" />
               <div class="truncate">
                 <span class="font-medium text-[#1f1f1f] truncate text-[13.5px] block">{{ file.name }}</span>
                 <div class="sm:hidden text-[11px] text-[#747775] flex items-center gap-1.5 mt-0.5">
@@ -178,12 +185,13 @@
 </template>
 
 <script setup>
-import { ref, computed } from 'vue';
+import { ref, reactive, computed } from 'vue';
 import { MoreVertical, Star } from 'lucide-vue-next';
 import { useDriveStore } from '../../stores/drive';
 import { useAuthStore } from '../../stores/auth';
 import { useFeedbackStore } from '../../stores/feedback';
 import { formatUserDisplay } from '../../utils/user';
+import { isImageFile, thumbUrl } from '../../utils/thumbnail';
 import FileIcon from './FileIcon.vue';
 
 const emit = defineEmits(['openFolder', 'openFile', 'contextMenu']);
@@ -192,6 +200,7 @@ const auth = useAuthStore();
 const feedback = useFeedbackStore();
 
 const activeDropFolderId = ref(null);
+const failedThumbs = reactive(new Set());
 const isDesktop = computed(() => typeof window !== 'undefined' && window.innerWidth >= 768);
 
 const allDisplayItems = computed(() => [

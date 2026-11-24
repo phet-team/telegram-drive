@@ -1,5 +1,6 @@
 import io
 import math
+import time
 from django.test import TestCase
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
@@ -527,3 +528,84 @@ class ApiTokenFolderRestrictionTests(TestCase):
             'filename': 'denied.png', 'total_size': 64, 'folder_id': str(foreign.id),
         })
         self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
+
+
+class ThumbnailTests(TestCase):
+    """Image thumbnails: /thumb/ endpoint auth, format gating, and ETag handling."""
+
+    def setUp(self):
+        from PIL import Image
+        self.client = APIClient()
+        self.user = User.objects.create_user(
+            email="thumb@test.com",
+            password="password123",
+            storage_quota=None,
+            system_storage_allowed=True,
+        )
+        self.client.force_authenticate(user=self.user)
+        buf = io.BytesIO()
+        Image.new('RGB', (64, 64), 'red').save(buf, 'PNG')
+        self.png_bytes = buf.getvalue()
+
+    def _upload(self, filename, data, mime_type):
+        init_res = self.client.post('/api/drive/uploads/initiate/', {
+            'filename': filename,
+            'total_size': len(data),
+            'mime_type': mime_type,
+        })
+        self.assertEqual(init_res.status_code, status.HTTP_201_CREATED)
+        session_id = init_res.data['session_id']
+        self.client.put(f'/api/drive/uploads/{session_id}/chunks/0/', data=data,
+                        content_type='application/octet-stream')
+        comp_res = self.client.post(f'/api/drive/uploads/{session_id}/complete/')
+        self.assertEqual(comp_res.status_code, status.HTTP_201_CREATED)
+        return comp_res.data['id']
+
+    def test_image_thumb_returns_jpeg(self):
+        file_id = self._upload('photo.png', self.png_bytes, 'image/png')
+        res = self.client.get(f'/api/drive/files/{file_id}/thumb/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res['Content-Type'], 'image/jpeg')
+        self.assertEqual(res.content[:2], b'\xff\xd8')  # JPEG magic
+
+    def test_non_image_thumb_returns_404(self):
+        file_id = self._upload('notes.txt', b'hello world', 'text/plain')
+        res = self.client.get(f'/api/drive/files/{file_id}/thumb/')
+        self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_thumb_token_grants_thumb_but_not_stream(self):
+        file_id = self._upload('photo.png', self.png_bytes, 'image/png')
+        anon = APIClient()
+        token = generate_media_token('thumb', str(file_id), str(file_id), expires_in_seconds=86400)
+        thumb_res = anon.get(f'/api/drive/files/{file_id}/thumb/?token={token}')
+        self.assertEqual(thumb_res.status_code, status.HTTP_200_OK)
+        stream_res = anon.get(f'/api/drive/files/{file_id}/stream/?token={token}')
+        self.assertEqual(stream_res.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_thumb_if_none_match_returns_304(self):
+        file_id = self._upload('photo.png', self.png_bytes, 'image/png')
+        first = self.client.get(f'/api/drive/files/{file_id}/thumb/')
+        self.assertEqual(first.status_code, status.HTTP_200_OK)
+        etag = first['ETag']
+        res = self.client.get(f'/api/drive/files/{file_id}/thumb/', HTTP_IF_NONE_MATCH=etag)
+        self.assertEqual(res.status_code, 304)
+        self.assertEqual(res['ETag'], etag)
+        self.assertEqual(res['Cache-Control'], 'private, no-store')
+        self.assertIn('Authorization', [v.strip() for v in res['Vary'].split(',')])
+
+    def test_forged_two_part_token_rejected_by_stream_and_thumb(self):
+        # Legacy 2-part tokens are no longer parsed: an attacker-chosen expiry must not grant access.
+        file_id = self._upload('photo.png', self.png_bytes, 'image/png')
+        anon = APIClient()
+        forged = f'{int(time.time()) + 3600}.forged'
+        stream_res = anon.get(f'/api/drive/files/{file_id}/stream/?token={forged}')
+        self.assertEqual(stream_res.status_code, status.HTTP_403_FORBIDDEN)
+        thumb_res = anon.get(f'/api/drive/files/{file_id}/thumb/?token={forged}')
+        self.assertEqual(thumb_res.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_svg_with_charset_param_thumb_returns_404(self):
+        # Mime parameters after ';' must not bypass the SVG exclusion.
+        file_id = self._upload('icon.svg', b'<svg xmlns="http://www.w3.org/2000/svg"/>',
+                               'image/svg+xml; charset=utf-8')
+        res = self.client.get(f'/api/drive/files/{file_id}/thumb/')
+        self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND)

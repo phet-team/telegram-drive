@@ -95,7 +95,14 @@
         >
           <!-- Thumbnail / Preview Canvas Area -->
           <div class="h-28 sm:h-36 bg-[#f0f4f9] group-hover:bg-[#e9eef6] flex items-center justify-center p-4 sm:p-6 border-b border-gray-100 transition-colors relative">
-            <FileIcon :mime-type="file.mime_type" size="xl" />
+            <img
+              v-if="isImageFile(file) && file.thumb_token && !failedThumbs.has(file.id)"
+              :src="thumbUrl(file)"
+              :alt="file.name"
+              class="max-w-full max-h-full object-contain rounded-lg shadow-xs"
+              @error="failedThumbs.add(file.id)"
+            />
+            <FileIcon v-else :mime-type="file.mime_type" size="xl" />
 
             <Star v-if="file.is_starred" class="w-4 h-4 fill-[#f4b400] text-[#f4b400] absolute top-2.5 right-2.5 drop-shadow-xs" />
           </div>
@@ -165,12 +172,13 @@
 </template>
 
 <script setup>
-import { ref, computed } from 'vue';
+import { ref, reactive, computed } from 'vue';
 import { MoreVertical, Star } from 'lucide-vue-next';
 import { useDriveStore } from '../../stores/drive';
 import { useAuthStore } from '../../stores/auth';
 import { useFeedbackStore } from '../../stores/feedback';
 import { formatUserDisplay } from '../../utils/user';
+import { isImageFile, thumbUrl } from '../../utils/thumbnail';
 import FileIcon from './FileIcon.vue';
 
 const emit = defineEmits(['openFolder', 'openFile', 'contextMenu']);
@@ -179,6 +187,7 @@ const auth = useAuthStore();
 const feedback = useFeedbackStore();
 
 const activeDropFolderId = ref(null);
+const failedThumbs = reactive(new Set());
 const isDesktop = computed(() => typeof window !== 'undefined' && window.innerWidth >= 768);
 
 const allDisplayItems = computed(() => [
